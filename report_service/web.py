@@ -1,7 +1,7 @@
 """HTTP-сервер сервиса отчётов (стандартная библиотека Python).
 
 Маршруты:
-  GET  /                              список проектов (?manager=, ?all=1)
+  GET  /                              список проектов (?manager=, ?q= — поиск по названию, ?all=1)
   GET  /projects/<код>                карточка проекта и история отчётов
   POST /projects/<код>/reports        сформировать и сохранить отчёт
   GET  /reports                       архив всех отчётов
@@ -133,8 +133,9 @@ LOCKED_MSG = "Отчёт зафиксирован — изменить его б
 # --- обработчики --------------------------------------------------------------
 def h_index(h, conn, q):
     show_all = q.get("all") == "1"
+    query = (q.get("q") or "").strip()[:200]
     projects = service.list_projects(CLIENT, conn, show_all=show_all)
-    h._send(200, templates.projects_page(projects, show_all, q.get("manager", "")))
+    h._send(200, templates.projects_page(projects, show_all, q.get("manager", ""), query))
 
 
 def h_project(h, conn, q, code):

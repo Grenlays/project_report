@@ -10,6 +10,9 @@ MAIN_API = MAIN_URL + "/api/v1"
 # Ходить к главному сервису напрямую, минуя корпоративный прокси
 MAIN_NO_PROXY = os.environ.get("MAIN_NO_PROXY", "1") == "1"
 MAIN_TIMEOUT = int(os.environ.get("MAIN_TIMEOUT", "90"))
+# Доменный вход в главный сервис (не обязателен: чтение портфеля доступно без входа)
+MAIN_LOGIN = os.environ.get("MAIN_LOGIN", "").strip()
+MAIN_PASSWORD = os.environ.get("MAIN_PASSWORD", "")
 
 # Хранилище отчётов
 DB_PATH = Path(os.environ.get("REPORT_DB", BASE_DIR / "data" / "reports.sqlite3"))

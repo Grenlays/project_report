@@ -1,8 +1,9 @@
 """Клиент главного сервиса «Разработки».
 
 Строго только чтение: разрешены GET-запросы и единственный POST — вход
-наблюдателем (/auth/login-viewer), который ничего не меняет в данных.
-Любой другой запрос клиент откажется отправлять.
+под доменной учётной записью (/auth/login), который ничего не меняет в данных.
+Любой другой запрос клиент откажется отправлять. Без MAIN_LOGIN клиент работает
+анонимно: данные портфеля главный сервис отдаёт на чтение без входа.
 """
 import json
 import threading
@@ -12,7 +13,7 @@ import urllib.request
 
 from . import config
 
-_ALLOWED_POST = {"/auth/login-viewer"}
+_ALLOWED_POST = {"/auth/login"}
 
 
 class MainServiceError(RuntimeError):
@@ -28,7 +29,7 @@ class MainClient:
         self._lock = threading.Lock()
 
     # --- низкоуровневые запросы -------------------------------------------
-    def _request(self, method: str, path: str, params=None, auth=True):
+    def _request(self, method: str, path: str, params=None, auth=True, json_body=None):
         if method == "POST" and path not in _ALLOWED_POST:
             raise MainServiceError(f"Запрещённый запрос к главному сервису: {method} {path}")
         if method not in ("GET", "POST"):
@@ -36,9 +37,14 @@ class MainClient:
         url = self.api_base + path
         if params:
             url += "?" + urllib.parse.urlencode(params)
-        req = urllib.request.Request(url, method=method, data=b"" if method == "POST" else None)
+        data = None
+        if method == "POST":
+            data = json.dumps(json_body or {}).encode("utf-8")
+        req = urllib.request.Request(url, method=method, data=data)
         req.add_header("Accept", "application/json")
-        if auth:
+        if method == "POST":
+            req.add_header("Content-Type", "application/json")
+        if auth and config.MAIN_LOGIN:
             req.add_header("Authorization", f"Bearer {self._get_token()}")
         try:
             with self._opener.open(req, timeout=config.MAIN_TIMEOUT) as resp:
@@ -54,16 +60,21 @@ class MainClient:
     def _get_token(self):
         with self._lock:
             if not self._token:
-                data = self._request("POST", "/auth/login-viewer", auth=False)
+                data = self._request("POST", "/auth/login", auth=False,
+                                     json_body={"username": config.MAIN_LOGIN,
+                                                "password": config.MAIN_PASSWORD})
                 self._token = data.get("access_token")
                 if not self._token:
-                    raise MainServiceError("Не удалось войти в главный сервис как наблюдатель")
+                    raise MainServiceError("Не удалось войти в главный сервис под доменной учётной записью")
             return self._token
 
     def get(self, path: str, params=None):
         try:
             return self._request("GET", path, params)
         except _Unauthorized:
+            if not config.MAIN_LOGIN:
+                raise MainServiceError("Главный сервис требует авторизации — "
+                                       "задайте MAIN_LOGIN и MAIN_PASSWORD")
             with self._lock:
                 self._token = None
             return self._request("GET", path, params)

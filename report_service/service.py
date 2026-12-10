@@ -2,6 +2,7 @@
 from datetime import date, datetime, timedelta
 
 from . import config, db
+from .main_client import MainServiceError
 from .report_builder import (attach_hours, build_milestones, dev_deadline, enrich_stages,
                              hours_summary, project_code, project_hours, project_info, select_stages,
                              stage_hours)
@@ -79,7 +80,11 @@ def build_payload(client, code, author, now, period_start, prev, prev_payloads):
     filters = client.filters()
     managers = sorted({s.get("manager") for s in st if s.get("manager")})
     info = project_info(status_row, managers[0] if managers else None)
-    info["dev_deadline"] = dev_deadline((client.roadmap() or {}).get("projects"), code)
+    try:
+        roadmap = client.roadmap()
+    except MainServiceError:  # срока завершения нет — отчёт строится без него
+        roadmap = None
+    info["dev_deadline"] = dev_deadline((roadmap or {}).get("projects"), code)
     details = _project_details(client, filters, code, {s["project_name"] for s in st})
     sub_map = filters.get("subdivision_map") or {}
     hours = stage_hours(details, sub_map, period_start)

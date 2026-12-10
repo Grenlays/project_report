@@ -621,6 +621,98 @@ class NotesTests(unittest.TestCase):
         self.assertEqual(st, 404)
 
 
+class ProjectsListTests(unittest.TestCase):
+    """Поиск по названию на главной странице со списком проектов."""
+
+    def setUp(self):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from report_service import config, web
+        self.tmp = tempfile.TemporaryDirectory()
+        self._old_db = config.DB_PATH
+        config.DB_PATH = Path(self.tmp.name) / "t.sqlite3"
+        self.conn = db.connect()
+        self._old_client = web.CLIENT
+        client = FakeClient()
+        client.status_data = [
+            {"ID проекта": "J028", "Наименование проекта": "Стимулятор MSP",
+             "Направление проекта": "Магнитная стимуляция", "Тип проекта": "Разработка изделия",
+             "Статус проекта": "Разработка", "Менеджер проекта": "Горский С.Ю."},
+            {"ID проекта": "J090", "Наименование проекта": "Ёжик-стимулятор",
+             "Направление проекта": "Магнитная стимуляция", "Тип проекта": "Разработка изделия",
+             "Статус проекта": "Разработка", "Менеджер проекта": "Иванов И.И."},
+            {"ID проекта": "J091", "Наименование проекта": "Завершённый прибор",
+             "Направление проекта": "Магнитная стимуляция", "Тип проекта": "Разработка изделия",
+             "Статус проекта": "Завершен", "Менеджер проекта": "Иванов И.И."},
+        ]
+        web.CLIENT = client
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), web.Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}"
+
+    def tearDown(self):
+        from report_service import config, web
+        self.srv.shutdown()
+        self.srv.server_close()
+        web.CLIENT = self._old_client
+        config.DB_PATH = self._old_db
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def get(self, **params):
+        import urllib.request
+        from urllib.parse import urlencode
+        url = self.base + "/" + (("?" + urlencode(params)) if params else "")
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=10) as resp:
+            return resp.read().decode("utf-8")
+
+    def test_search_by_name(self):
+        html = self.get(q="MSP")
+        self.assertIn("Стимулятор MSP", html)
+        self.assertNotIn("Ёжик-стимулятор", html)
+        # без учёта регистра и с «е» вместо «ё»
+        html = self.get(q="ЕЖИК")
+        self.assertIn("Ёжик-стимулятор", html)
+        self.assertNotIn("Стимулятор MSP", html)
+        # все слова запроса должны найтись
+        html = self.get(q="ежик стим")
+        self.assertIn("Ёжик-стимулятор", html)
+        self.assertNotIn("Стимулятор MSP", html)
+        # общая часть названия находит оба проекта, запрос сохраняется в поле
+        html = self.get(q="стимул")
+        self.assertIn("Стимулятор MSP", html)
+        self.assertIn("Ёжик-стимулятор", html)
+        self.assertIn('value="стимул"', html)
+        # без поиска видны все активные проекты, поле поиска есть
+        html = self.get()
+        self.assertIn('name="q"', html)
+        self.assertIn("Стимулятор MSP", html)
+        self.assertIn("Ёжик-стимулятор", html)
+        self.assertNotIn("Завершённый прибор", html)
+
+    def test_search_combined_with_manager(self):
+        html = self.get(q="стимул", manager="Иванов И.И.")
+        self.assertIn("Ёжик-стимулятор", html)
+        self.assertNotIn("Стимулятор MSP", html)
+
+    def test_search_finds_inactive_when_requested(self):
+        self.assertNotIn("Завершённый прибор", self.get(q="заверш"))
+        self.assertIn("Завершённый прибор", self.get(q="заверш", all="1"))
+
+    def test_no_results(self):
+        html = self.get(q="ничего такого")
+        self.assertIn("проектов не найдено", html)
+        self.assertIn("Завершённые и отменённые проекты не ищутся", html)  # подсказка про фильтр
+        self.assertIn("Сбросить поиск", html)
+        self.assertNotIn("Стимулятор MSP", html)
+
+    def test_query_is_escaped(self):
+        html = self.get(q='<b>"x"')
+        self.assertIn('value="&lt;b&gt;&quot;x&quot;"', html)
+        self.assertNotIn('value="<b>', html)
+
+
 class ClientGuardTests(unittest.TestCase):
     def test_write_requests_refused(self):
         c = MainClient("http://127.0.0.1:9/api/v1")
@@ -629,6 +721,89 @@ class ClientGuardTests(unittest.TestCase):
         self.assertIn("Запрещённый", str(cm.exception))
         with self.assertRaises(MainServiceError):
             c._request("PUT", "/portfolio/project-groups", auth=False)
+
+
+class MainClientAuthTests(unittest.TestCase):
+    """Вход в главный сервис: анонимно или под доменной учёткой."""
+
+    def setUp(self):
+        import json as _json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from report_service import config
+        self.calls = []
+        self.gets = 0
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _json(self, obj, code=200):
+                data = _json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+                outer.calls.append(("POST", self.path, self.headers.get("Authorization"), body))
+                self._json({"access_token": "T1"})
+
+            def do_GET(self):
+                outer.calls.append(("GET", self.path, self.headers.get("Authorization"), None))
+                if self.path.endswith("/need-auth"):
+                    outer.gets += 1
+                    if outer.gets == 1:
+                        return self._json({"detail": "no"}, 401)
+                self._json([{"ok": True}])
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.srv.server_address[1]}/api/v1"
+        self._old = (config.MAIN_LOGIN, config.MAIN_PASSWORD)
+        config.MAIN_LOGIN, config.MAIN_PASSWORD = "", ""
+
+    def tearDown(self):
+        from report_service import config
+        self.srv.shutdown()
+        self.srv.server_close()
+        config.MAIN_LOGIN, config.MAIN_PASSWORD = self._old
+
+    def paths(self):
+        return [(m, p.split("/api/v1")[-1]) for m, p, _, _ in self.calls]
+
+    def test_anonymous_reads_without_login(self):
+        self.assertEqual(MainClient(self.base).project_statuses(), [{"ok": True}])
+        self.assertEqual(self.paths(), [("GET", "/portfolio/project-status")])
+        self.assertIsNone(self.calls[0][2])
+
+    def test_domain_login_uses_token(self):
+        from report_service import config
+        config.MAIN_LOGIN, config.MAIN_PASSWORD = "ivanov", "secret"
+        c = MainClient(self.base)
+        c.project_statuses()
+        c.project_statuses()
+        self.assertEqual(self.paths(), [("POST", "/auth/login"),
+                                        ("GET", "/portfolio/project-status"),
+                                        ("GET", "/portfolio/project-status")])
+        self.assertIn('"username": "ivanov"', self.calls[0][3])
+        self.assertIn('"password": "secret"', self.calls[0][3])
+        self.assertEqual(self.calls[1][2], "Bearer T1")
+
+    def test_token_is_refreshed_after_401(self):
+        from report_service import config
+        config.MAIN_LOGIN, config.MAIN_PASSWORD = "ivanov", "secret"
+        self.assertEqual(MainClient(self.base).get("/need-auth"), [{"ok": True}])
+        self.assertEqual(self.paths(), [("POST", "/auth/login"), ("GET", "/need-auth"),
+                                        ("POST", "/auth/login"), ("GET", "/need-auth")])
+
+    def test_anonymous_401_is_clear_error(self):
+        with self.assertRaises(MainServiceError) as cm:
+            MainClient(self.base).get("/need-auth")
+        self.assertIn("MAIN_LOGIN", str(cm.exception))
 
 
 class BackupTests(unittest.TestCase):

@@ -263,28 +263,71 @@ def status_badge(status):
 
 
 # --- список проектов --------------------------------------------------------
-def projects_page(projects, show_all, manager):
+def _search_key(text):
+    """Ключ для поиска: без регистра, «ё» как «е», без лишних пробелов."""
+    return " ".join((text or "").casefold().replace("ё", "е").split())
+
+
+# Мгновенная фильтрация строк таблицы по мере ввода. Сервер фильтрует по тому же
+# правилу (GET ?q=), поэтому поиск работает и без JavaScript, и по ссылке.
+SEARCH_SCRIPT = """<script>
+(function(){var i=document.getElementById('pq');if(!i)return;
+var rows=[].slice.call(document.querySelectorAll('tr[data-name]')),empty=document.getElementById('pqEmpty');
+function key(s){return (s||'').toLowerCase().replace(/ё/g,'е').trim();}
+function apply(){var w=key(i.value).split(/\\s+/).filter(Boolean),n=0;
+rows.forEach(function(r){var name=key(r.getAttribute('data-name'));
+var ok=w.every(function(x){return name.indexOf(x)>=0;});r.style.display=ok?'':'none';if(ok)n++;});
+if(empty)empty.hidden=n!==0;}
+i.addEventListener('input',apply);})();
+</script>"""
+
+
+def projects_page(projects, show_all, manager, query=""):
     managers = sorted({p["manager"] for p in projects if p["manager"]})
-    rows = [p for p in projects if not manager or p["manager"] == manager]
+    words = _search_key(query).split()
+
+    def matches(p):
+        # каждое слово запроса должно встречаться в названии проекта
+        return ((not manager or p["manager"] == manager)
+                and all(w in _search_key(p["name"]) for w in words))
+
+    rows = [p for p in projects if matches(p)]
     opts = "".join(f'<option value="{e(m)}"{" selected" if m == manager else ""}>{e(m)}</option>' for m in managers)
     tr = "".join(
-        f'<tr><td><a href="/projects/{e(p["code"])}">{e(p["code"])}</a></td>'
+        f'<tr data-name="{e(_search_key(p["name"]))}">'
+        f'<td><a href="/projects/{e(p["code"])}">{e(p["code"])}</a></td>'
         f'<td><a href="/projects/{e(p["code"])}">{e(p["name"])}</a></td><td>{e(p["direction"])}</td>'
         f'<td>{e(p["manager"]) or "—"}</td><td>{status_badge(p["status"])}</td><td>{e(p["type"])}</td>'
         f'<td class="date">{fmt_dt(p["last_report"]) if p["last_report"] else "—"}'
         f'{f" <span class=muted>({p["reports_count"]})</span>" if p["reports_count"] else ""}</td></tr>'
         for p in rows)
+    if rows:
+        # строка для мгновенной фильтрации в браузере, показывается скриптом выше
+        tbody = tr + '<tr id="pqEmpty" hidden><td colspan=7 class=empty>Ничего не найдено</td></tr>'
+    elif words:
+        # завершённые и отменённые скрыты фильтром — подсказываем, почему поиск пуст
+        hint = "" if show_all else (" Завершённые и отменённые проекты не ищутся — "
+                                    "включите их в фильтре выше.")
+        tbody = (f'<tr><td colspan=7 class=empty>По запросу «{e(query.strip())}» проектов не найдено.{hint} '
+                 f'<a href="/">Сбросить поиск</a></td></tr>')
+    else:
+        tbody = '<tr><td colspan=7 class=empty>Нет проектов</td></tr>'
+    reset = ('<a class="btn sec" href="/" title="Сбросить поиск и фильтр по менеджеру">Сбросить</a>'
+             if words or manager else "")
     body = f"""
 <h1>Проекты разработки</h1>
 <p class="muted">Данные берутся из главного сервиса в режиме наблюдателя. Выберите проект, чтобы сформировать отчёт.</p>
 <form class="inline card noprint" method="get">
+ <label>Поиск по названию<input type="search" name="q" id="pq" value="{e(query)}" placeholder="часть названия"
+ autocomplete="off" style="min-width:240px"></label>
  <label>Менеджер проекта<select name="manager"><option value="">Все</option>{opts}</select></label>
  <label style="flex-direction:row;align-items:center;gap:6px"><input type="checkbox" name="all" value="1" style="min-width:0"
  {"checked" if show_all else ""}> включая завершённые и отменённые</label>
- <button class="btn sec">Показать</button>
+ <button class="btn sec">Показать</button>{reset}
 </form>
 <div class="wrap"><table><thead><tr><th>ID</th><th>Проект</th><th>Продуктовое направление</th><th>Менеджер</th><th>Статус</th>
-<th>Тип</th><th>Последний отчёт</th></tr></thead><tbody>{tr or '<tr><td colspan=7 class=empty>Нет проектов</td></tr>'}</tbody></table></div>"""
+<th>Тип</th><th>Последний отчёт</th></tr></thead><tbody>{tbody}</tbody></table></div>
+{SEARCH_SCRIPT if rows else ""}"""
     return page("Проекты", body)
 
 
